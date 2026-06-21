@@ -64,7 +64,7 @@ func (c *WorkwxApp) getAccessToken() (tokenInfo, error) {
 	if err != nil {
 		return tokenInfo{}, err
 	}
-	return tokenInfo{token: get.AccessToken, expiresIn: time.Duration(get.ExpiresInSecs)}, nil
+	return tokenInfo{token: get.AccessToken, expiresIn: time.Duration(get.ExpiresInSecs) * time.Second}, nil
 }
 
 // SpawnAccessTokenRefresher 启动该 app 的 access token 刷新 goroutine
@@ -102,7 +102,7 @@ func (c *WorkwxApp) getJSAPITicket() (tokenInfo, error) {
 	if err != nil {
 		return tokenInfo{}, err
 	}
-	return tokenInfo{token: get.Ticket, expiresIn: time.Duration(get.ExpiresInSecs)}, nil
+	return tokenInfo{token: get.Ticket, expiresIn: time.Duration(get.ExpiresInSecs) * time.Second}, nil
 }
 
 // SpawnJSAPITicketRefresher 启动该 app 的 JSAPI_ticket 刷新 goroutine
@@ -140,7 +140,7 @@ func (c *WorkwxApp) getJSAPITicketAgentConfig() (tokenInfo, error) {
 	if err != nil {
 		return tokenInfo{}, err
 	}
-	return tokenInfo{token: get.Ticket, expiresIn: time.Duration(get.ExpiresInSecs)}, nil
+	return tokenInfo{token: get.Ticket, expiresIn: time.Duration(get.ExpiresInSecs) * time.Second}, nil
 }
 
 // SpawnJSAPITicketAgentConfigRefresher 启动该 app 的 JSAPI_ticket_agent_config 刷新 goroutine
@@ -221,7 +221,7 @@ func (t *token) syncToken() error {
 	defer t.mutex.Unlock()
 
 	t.token = get.token
-	t.expiresIn = get.expiresIn * time.Second
+	t.expiresIn = get.expiresIn
 	t.lastRefresh = time.Now()
 
 	if t.persistence != nil {

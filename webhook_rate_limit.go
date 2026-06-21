@@ -3,6 +3,7 @@ package workwx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -40,17 +41,23 @@ var ErrWebhookQueueFull = errors.New("webhook send queue is full")
 // rateLimitedFunc 被限流的函数类型
 type rateLimitedFunc func() error
 
-// webhookRateLimiter Webhook 发送速率限制器
+// queuedTask 封装了入队任务与其结果通道
+type queuedTask struct {
+	fn      rateLimitedFunc
+	result  chan error
+}
 type webhookRateLimiter struct {
 	config *WebhookRateLimitConfig
 	logger func(format string, args ...any)
 
-	mutex      sync.Mutex
-	tokens     float64
-	lastRefill time.Time
-	stopChan   chan struct{}
-	queue      chan rateLimitedFunc
-	stopped    bool
+	mutex       sync.Mutex
+	stopOnce    sync.Once
+	tokens      float64
+	lastRefill  time.Time
+	stopChan    chan struct{}
+	queue      chan *queuedTask
+	queueClosed bool
+	stopped     bool
 }
 
 // newWebhookRateLimiter 创建 Webhook 速率限制器
@@ -81,7 +88,7 @@ func newWebhookRateLimiter(config *WebhookRateLimitConfig, logger func(format st
 		if queueSize <= 0 {
 			queueSize = 10000
 		}
-		limiter.queue = make(chan rateLimitedFunc, queueSize)
+		limiter.queue = make(chan *queuedTask, queueSize)
 		go limiter.queueWorker()
 	}
 
@@ -152,16 +159,35 @@ func (l *webhookRateLimiter) queueWorker() {
 		case <-l.stopChan:
 			l.mutex.Lock()
 			l.stopped = true
-			close(l.queue)
+			if !l.queueClosed {
+				l.queueClosed = true
+				close(l.queue)
+			}
 			l.mutex.Unlock()
+			// 排空剩余任务，通知它们已取消
+			for task := range l.queue {
+				if task != nil && task.result != nil {
+					task.result <- errors.New("rate limiter stopped")
+					close(task.result)
+				}
+			}
 			return
-		case fn := <-l.queue:
-			if err := l.waitForToken(context.Background()); err != nil {
-				l.logger("queue worker failed to acquire token: %v", err)
+		case task := <-l.queue:
+			if task == nil {
 				continue
 			}
-			if err := fn(); err != nil {
-				l.logger("queued webhook send failed: %v", err)
+			var sendErr error
+			if err := l.waitForToken(context.Background()); err != nil {
+				sendErr = fmt.Errorf("queue worker failed to acquire token: %w", err)
+			} else {
+				sendErr = task.fn()
+				if sendErr != nil {
+					l.logger("queued webhook send failed: %v", sendErr)
+				}
+			}
+			if task.result != nil {
+				task.result <- sendErr
+				close(task.result)
 			}
 		}
 	}
@@ -172,6 +198,13 @@ func (l *webhookRateLimiter) execute(fn rateLimitedFunc) error {
 	if l == nil {
 		return fn()
 	}
+
+	l.mutex.Lock()
+	if l.stopped {
+		l.mutex.Unlock()
+		return errors.New("rate limiter stopped")
+	}
+	l.mutex.Unlock()
 
 	if l.tryAcquire() {
 		return fn()
@@ -190,27 +223,50 @@ func (l *webhookRateLimiter) execute(fn rateLimitedFunc) error {
 
 	default:
 		l.mutex.Lock()
-		if l.stopped {
+		if l.stopped || l.queueClosed {
 			l.mutex.Unlock()
 			return errors.New("rate limiter stopped")
 		}
+		if l.queue == nil {
+			l.mutex.Unlock()
+			return errors.New("rate limiter queue not initialized")
+		}
+
+		resultCh := make(chan error, 1)
+		task := &queuedTask{fn: fn, result: resultCh}
 
 		select {
-		case l.queue <- fn:
+		case l.queue <- task:
 			l.mutex.Unlock()
-			return nil
 		default:
 			l.mutex.Unlock()
 			l.logger("webhook send queue is full")
 			return ErrWebhookQueueFull
 		}
+
+		// 等待异步发送结果返回给调用方
+		select {
+		case err := <-resultCh:
+			return err
+		case <-l.stopChan:
+			return errors.New("rate limiter stopped while waiting for queued send result")
+		}
 	}
 }
 
-// stop 停止速率限制器
+// stop 停止速率限制器，幂等安全，可反复调用
 func (l *webhookRateLimiter) stop() {
 	if l == nil {
 		return
 	}
-	close(l.stopChan)
+	l.stopOnce.Do(func() {
+		l.mutex.Lock()
+		l.stopped = true
+		if l.queue != nil && !l.queueClosed {
+			l.queueClosed = true
+			close(l.queue)
+		}
+		l.mutex.Unlock()
+		close(l.stopChan)
+	})
 }
