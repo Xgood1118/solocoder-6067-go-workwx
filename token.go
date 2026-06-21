@@ -29,6 +29,8 @@ type token struct {
 	lastRefresh      time.Time
 	getTokenFunc     func() (tokenInfo, error)
 	externalProvider ITokenProvider
+	persistence      *tokenPersistence
+	logger           func(format string, args ...any)
 }
 
 func newToken(
@@ -38,12 +40,14 @@ func newToken(
 	if externalProvider != nil {
 		return &token{
 			externalProvider: externalProvider,
+			logger:           func(format string, args ...any) {},
 		}
 	}
 
 	return &token{
 		mutex:        &sync.RWMutex{},
 		getTokenFunc: refresher,
+		logger:       func(format string, args ...any) {},
 	}
 }
 
@@ -163,6 +167,28 @@ func (c *WorkwxApp) SpawnJSAPITicketAgentConfigRefresherWithContext(ctx context.
 	go c.jsapiTicketAgentConfig.tokenRefresher(ctx)
 }
 
+func (t *token) enablePersistence(config *TokenPersistenceConfig) {
+	if config == nil || config.CacheFilePath == "" {
+		return
+	}
+
+	if config.EncryptionMode == TokenPersistenceEncryptionAES && len(config.AESKey) != 32 {
+		t.logger("invalid AES key length: %d, expected 32 bytes for AES-256, persistence disabled", len(config.AESKey))
+		return
+	}
+
+	t.persistence = newTokenPersistence(config, t.logger)
+
+	if cache, err := t.persistence.loadWithRetry(); err == nil && cache != nil {
+		t.mutex.Lock()
+		t.token = cache.Token
+		t.expiresIn = time.Until(cache.ExpiresAt)
+		t.lastRefresh = cache.LastRefresh
+		t.mutex.Unlock()
+		t.logger("loaded token from disk cache, expires in %v", t.expiresIn)
+	}
+}
+
 func (t *token) getToken() (string, error) {
 	if t.externalProvider != nil {
 		tok, err := t.externalProvider.GetToken(context.TODO())
@@ -172,10 +198,9 @@ func (t *token) getToken() (string, error) {
 		return tok, nil
 	}
 
-	// intensive mutex juggling action
 	t.mutex.RLock()
 	if t.token == "" {
-		t.mutex.RUnlock() // RWMutex doesn't like recursive locking
+		t.mutex.RUnlock()
 		err := t.syncToken()
 		if err != nil {
 			return "", err
@@ -198,12 +223,25 @@ func (t *token) syncToken() error {
 	t.token = get.token
 	t.expiresIn = get.expiresIn * time.Second
 	t.lastRefresh = time.Now()
+
+	if t.persistence != nil {
+		go func(token string, expiresIn time.Duration) {
+			if err := t.persistence.save(token, expiresIn); err != nil {
+				t.logger("failed to persist token: %v", err)
+			}
+		}(t.token, t.expiresIn)
+	}
+
 	return nil
 }
 
 func (t *token) tokenRefresher(ctx context.Context) {
-	const refreshTimeWindow = 30 * time.Minute
 	const minRefreshDuration = 5 * time.Second
+
+	refreshTimeWindow := 30 * time.Minute
+	if t.persistence != nil {
+		refreshTimeWindow = t.persistence.config.RenewalLeadTime
+	}
 
 	var waitDuration time.Duration
 	for {
@@ -211,8 +249,7 @@ func (t *token) tokenRefresher(ctx context.Context) {
 		case <-time.After(waitDuration):
 			retryer := backoff.WithContext(backoff.NewExponentialBackOff(), ctx)
 			if err := backoff.Retry(t.syncToken, retryer); err != nil {
-				// TODO: logging
-				_ = err
+				t.logger("token refresh failed: %v", err)
 			}
 
 			waitUntilTime := t.lastRefresh.Add(t.expiresIn).Add(-refreshTimeWindow)

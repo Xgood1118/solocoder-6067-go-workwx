@@ -71,15 +71,24 @@ func (c *WebhookClient) sendMessage(
 	msgtype string,
 	content map[string]any,
 ) error {
-	req := map[string]any{
-		"msgtype": msgtype,
-		msgtype:   content,
-	}
+	return c.rateLimiter.execute(func() error {
+		req := map[string]any{
+			"msgtype": msgtype,
+			msgtype:   content,
+		}
 
-	err := c.executeQyapiJSONPost("/cgi-bin/webhook/send", req, nil)
-	if err != nil {
-		return err
-	}
+		err := c.executeQyapiJSONPost("/cgi-bin/webhook/send", req, nil)
+		if err != nil {
+			return err
+		}
 
-	return nil
+		return nil
+	})
+}
+
+// Stop 停止 Webhook 客户端，清理资源（如速率限制队列）
+func (c *WebhookClient) Stop() {
+	if c.rateLimiter != nil {
+		c.rateLimiter.stop()
+	}
 }

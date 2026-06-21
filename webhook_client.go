@@ -11,7 +11,8 @@ import (
 type WebhookClient struct {
 	opts options
 
-	key string
+	key         string
+	rateLimiter *webhookRateLimiter
 }
 
 // NewWebhookClient 构造一个群机器人客户端对象，需要提供 webhook 的 key。
@@ -22,11 +23,21 @@ func NewWebhookClient(key string, opts ...CtorOption) *WebhookClient {
 		o.applyTo(&optionsObj)
 	}
 
-	return &WebhookClient{
-		opts: optionsObj,
-
-		key: key,
+	logger := optionsObj.Logger
+	if logger == nil {
+		logger = func(format string, args ...any) {}
 	}
+
+	client := &WebhookClient{
+		opts: optionsObj,
+		key:  key,
+	}
+
+	if optionsObj.WebhookRateLimit != nil {
+		client.rateLimiter = newWebhookRateLimiter(optionsObj.WebhookRateLimit, logger)
+	}
+
+	return client
 }
 
 // Key 返回该群机器人客户端所配置的 webhook key。

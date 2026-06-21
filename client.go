@@ -62,6 +62,22 @@ func (c *Workwx) WithApp(corpSecret string, agentID int64) *WorkwxApp {
 	app.jsapiTicket = newToken(c.opts.JSAPITicketProvider, app.getJSAPITicket)
 	app.jsapiTicketAgentConfig = newToken(c.opts.JSAPITicketAgentConfigProvider, app.getJSAPITicketAgentConfig)
 
+	if c.opts.Logger != nil {
+		app.accessToken.logger = c.opts.Logger
+		app.jsapiTicket.logger = c.opts.Logger
+		app.jsapiTicketAgentConfig.logger = c.opts.Logger
+	}
+
+	if c.opts.AccessTokenPersistence != nil {
+		app.accessToken.enablePersistence(c.opts.AccessTokenPersistence)
+	}
+	if c.opts.JSAPITicketPersistence != nil {
+		app.jsapiTicket.enablePersistence(c.opts.JSAPITicketPersistence)
+	}
+	if c.opts.JSAPITicketAgentConfigPersistence != nil {
+		app.jsapiTicketAgentConfig.enablePersistence(c.opts.JSAPITicketAgentConfigPersistence)
+	}
+
 	return &app
 }
 

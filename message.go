@@ -210,6 +210,8 @@ func (c *WorkwxApp) SendTemplateCardMessage(
 // 收件人参数如果仅设置了 `OpenKfID` 字段，则为【客服发送消息】接口调用；
 // 收件人参数如果仅设置了 `Code` 字段，则为【发送欢迎语等事件响应消息】接口调用；
 // 否则为单纯的【发送应用消息】接口调用。
+//
+// 当传入的 UserIDs/PartyIDs/TagIDs 超过单次上限时，会自动分批调用并合并结果。
 func (c *WorkwxApp) sendMessage(
 	recipient *Recipient,
 	msgtype string,
@@ -217,6 +219,8 @@ func (c *WorkwxApp) sendMessage(
 	isSafe bool,
 ) error {
 	sendRequestFunc := c.execMessageSend
+	useBatching := false
+
 	if !recipient.isValidForMessageSend() {
 		if recipient.isValidForAppchatSend() {
 			sendRequestFunc = c.execAppchatSend
@@ -225,9 +229,14 @@ func (c *WorkwxApp) sendMessage(
 		} else if recipient.isValidForKfOnEventSend() {
 			sendRequestFunc = c.execKfOnEventSend
 		} else {
-			// TODO: better error
 			return errors.New("recipient invalid for message sending")
 		}
+	} else {
+		useBatching = true
+	}
+
+	if useBatching && recipient.needsBatching() {
+		return c.sendMessageBatched(recipient, msgtype, content, isSafe, sendRequestFunc)
 	}
 
 	req := reqMessage{
@@ -244,12 +253,63 @@ func (c *WorkwxApp) sendMessage(
 	}
 
 	resp, err := sendRequestFunc(req)
-
 	if err != nil {
 		return err
 	}
 
-	// TODO: what to do with resp?
-	_ = resp
+	result := &MessageSendResult{}
+	result.mergeBatchResponse(&resp)
+	if result.HasInvalidIDs() {
+		return &MessageSendError{Result: result}
+	}
+
+	return nil
+}
+
+// sendMessageBatched 分批发送消息
+func (c *WorkwxApp) sendMessageBatched(
+	recipient *Recipient,
+	msgtype string,
+	content map[string]any,
+	isSafe bool,
+	sendRequestFunc func(reqMessage) (respMessageSend, error),
+) error {
+	batches := recipient.splitIntoBatches()
+	result := &MessageSendResult{}
+	var firstErr error
+
+	for _, batch := range batches {
+		req := reqMessage{
+			ToUser:   batch.UserIDs,
+			ToParty:  batch.PartyIDs,
+			ToTag:    batch.TagIDs,
+			ChatID:   batch.ChatID,
+			AgentID:  c.AgentID,
+			Code:     batch.Code,
+			OpenKfID: batch.OpenKfID,
+			MsgType:  msgtype,
+			Content:  content,
+			IsSafe:   isSafe,
+		}
+
+		resp, err := sendRequestFunc(req)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		result.mergeBatchResponse(&resp)
+	}
+
+	if firstErr != nil {
+		return &MessageSendError{Result: result, Err: firstErr}
+	}
+
+	if result.HasInvalidIDs() {
+		return &MessageSendError{Result: result}
+	}
+
 	return nil
 }
